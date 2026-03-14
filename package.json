@@ -1,0 +1,14 @@
+{
+  "name": "watch-party",
+  "version": "1.0.0",
+  "description": "Self-hosted WebRTC watch party - share your screen with a viewer over LAN/internet",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ws": "^8.16.0"
+  }
+}
