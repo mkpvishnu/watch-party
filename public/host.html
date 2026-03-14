@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Host - Watch Party</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="page">
+    <div class="page-header">
+      <a href="index.html">&#8592;</a>
+      <h1>Host a Watch Party</h1>
+    </div>
+
+    <div class="hint">
+      <strong>Tip:</strong> When the browser asks what to share, choose a <strong>Chrome Tab</strong> or <strong>Window</strong>
+      and make sure the <strong>"Share tab audio"</strong> / <strong>"Share system audio"</strong> toggle is ON.
+      This is how your viewer hears the movie audio.
+    </div>
+
+    <!-- Step 1: Create Room -->
+    <div class="panel" id="create-panel">
+      <div class="panel-label">Step 1 &mdash; Create a Room</div>
+      <button class="btn btn-primary" id="btn-create">Create Room</button>
+    </div>
+
+    <!-- Step 2: Room created, share code -->
+    <div class="panel hidden" id="room-panel">
+      <div class="panel-label">Room Code &mdash; Share this with your viewer</div>
+      <div class="room-code-display">
+        <span class="room-code" id="room-code"></span>
+        <button class="btn-copy" id="btn-copy" title="Copy code">&#128203;</button>
+      </div>
+    </div>
+
+    <!-- Status -->
+    <div class="panel hidden" id="status-panel">
+      <div class="status-bar">
+        <div class="status">
+          <span class="status-dot" id="dot-ws"></span>
+          <span id="label-ws">Server</span>
+        </div>
+        <div class="status">
+          <span class="status-dot" id="dot-viewer"></span>
+          <span id="label-viewer">Viewer</span>
+        </div>
+        <div class="status">
+          <span class="status-dot" id="dot-webrtc"></span>
+          <span id="label-webrtc">Stream</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Controls -->
+    <div class="controls hidden" id="controls">
+      <button class="btn btn-primary" id="btn-share">Share Screen</button>
+      <button class="btn btn-outline" id="btn-mic" disabled>Microphone</button>
+      <button class="btn btn-danger" id="btn-stop" disabled>Stop Sharing</button>
+    </div>
+
+    <!-- Preview -->
+    <div class="video-container preview hidden" id="preview-container">
+      <video id="preview" autoplay muted playsinline></video>
+    </div>
+
+    <!-- Chat -->
+    <div class="panel chat-panel hidden" id="chat-panel">
+      <div class="panel-label">Chat</div>
+      <div class="chat-messages" id="chat-messages"></div>
+      <div class="chat-input-row">
+        <input type="text" id="chat-input" placeholder="Type a message..." autocomplete="off">
+        <button id="btn-chat-send">Send</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+    // DOM refs
+    const btnCreate = document.getElementById('btn-create');
+    const createPanel = document.getElementById('create-panel');
+    const roomPanel = document.getElementById('room-panel');
+    const roomCodeEl = document.getElementById('room-code');
+    const btnCopy = document.getElementById('btn-copy');
+    const statusPanel = document.getElementById('status-panel');
+    const controls = document.getElementById('controls');
+    const btnShare = document.getElementById('btn-share');
+    const btnMic = document.getElementById('btn-mic');
+    const btnStop = document.getElementById('btn-stop');
+    const previewContainer = document.getElementById('preview-container');
+    const previewVideo = document.getElementById('preview');
+    const chatPanel = document.getElementById('chat-panel');
+    const chatMessages = document.getElementById('chat-messages');
+    const chatInput = document.getElementById('chat-input');
+    const btnChatSend = document.getElementById('btn-chat-send');
+
+    const dotWs = document.getElementById('dot-ws');
+    const dotViewer = document.getElementById('dot-viewer');
+    const dotWebrtc = document.getElementById('dot-webrtc');
+    const labelViewer = document.getElementById('label-viewer');
+    const labelWebrtc = document.getElementById('label-webrtc');
+
+    let ws = null;
+    let pc = null;
+    let screenStream = null;
+    let micStream = null;
+    let micEnabled = false;
+    let roomCode = null;
+    let remoteDescriptionSet = false;
+    let iceCandidateBuffer = [];
+    let createRoomPending = false;
+
+    function setCreateButtonPending(isPending) {
+      createRoomPending = isPending;
+      btnCreate.disabled = isPending;
+      btnCreate.textContent = isPending ? 'Creating...' : 'Create Room';
+    }
+
+    function showError(msg) {
+      let box = document.getElementById('error-box');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'error-box';
+        box.className = 'hint';
+        box.style.borderColor = 'rgba(239, 68, 68, 0.5)';
+        box.style.background = 'rgba(239, 68, 68, 0.1)';
+        box.style.color = '#f87171';
+        controls.parentNode.insertBefore(box, controls);
+      }
+      box.textContent = msg;
+      box.classList.remove('hidden');
+      setTimeout(() => box.classList.add('hidden'), 8000);
+    }
+
+    function isWsOpen() {
+      return ws && ws.readyState === WebSocket.OPEN;
+    }
+
+    function send(obj, options = {}) {
+      const { requireRoom = false, silent = false } = options;
+      if (!isWsOpen()) {
+        if (!silent) showError('Not connected to the server.');
+        return false;
+      }
+      if (requireRoom && !roomCode) {
+        if (!silent) showError('Create a room first.');
+        return false;
+      }
+      ws.send(JSON.stringify(obj));
+      return true;
+    }
+
+    function resetPeerConnectionState() {
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+      remoteDescriptionSet = false;
+      iceCandidateBuffer = [];
+    }
+
+    function stopTracks(stream) {
+      if (!stream) return;
+      stream.getTracks().forEach((track) => track.stop());
+    }
+
+    function resetHostSessionUi() {
+      stopSharing({ notifyViewer: false });
+
+      roomCode = null;
+      roomCodeEl.textContent = '';
+      createPanel.classList.remove('hidden');
+      roomPanel.classList.add('hidden');
+      statusPanel.classList.add('hidden');
+      controls.classList.add('hidden');
+      chatPanel.classList.add('hidden');
+
+      dotViewer.className = 'status-dot';
+      labelViewer.textContent = 'Viewer';
+      dotWebrtc.className = 'status-dot';
+      labelWebrtc.textContent = 'Stream';
+      chatMessages.textContent = '';
+      chatInput.value = '';
+      setCreateButtonPending(false);
+    }
+
+    function handleSocketClosed() {
+      dotWs.className = 'status-dot disconnected';
+
+      if (createRoomPending) {
+        setCreateButtonPending(false);
+      }
+
+      if (roomCode) {
+        showError('Disconnected from server. Your room has ended. Create a new room to continue.');
+        resetHostSessionUi();
+      } else {
+        showError('Disconnected from server. Click "Create Room" to reconnect.');
+      }
+    }
+
+    async function connectWS() {
+      if (isWsOpen()) return ws;
+
+      if (ws && ws.readyState === WebSocket.CONNECTING) {
+        return new Promise((resolve, reject) => {
+          ws.addEventListener('open', () => resolve(ws), { once: true });
+          ws.addEventListener('error', () => reject(new Error('Failed to connect to server.')), { once: true });
+        });
+      }
+
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${location.host}`);
+
+      ws.onopen = () => {
+        dotWs.className = 'status-dot connected';
+      };
+
+      ws.onclose = () => {
+        handleSocketClosed();
+      };
+
+      ws.onmessage = (event) => {
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        handleSignal(msg);
+      };
+
+      return new Promise((resolve, reject) => {
+        ws.addEventListener('open', () => resolve(ws), { once: true });
+        ws.addEventListener('error', () => reject(new Error('Failed to connect to server.')), { once: true });
+      });
+    }
+
+    async function flushBufferedIceCandidates() {
+      if (!pc || !remoteDescriptionSet || iceCandidateBuffer.length === 0) {
+        return;
+      }
+
+      const pendingCandidates = iceCandidateBuffer;
+      iceCandidateBuffer = [];
+
+      for (const candidate of pendingCandidates) {
+        try {
+          await pc.addIceCandidate(candidate);
+        } catch (err) {
+          console.error('Failed to add buffered ICE candidate:', err);
+        }
+      }
+    }
+
+    async function handleSignal(msg) {
+      switch (msg.type) {
+        case 'error':
+          showError(msg.data || 'Server rejected the request.');
+          if (createRoomPending) {
+            setCreateButtonPending(false);
+          }
+          break;
+
+        case 'room-created':
+          roomCode = msg.room;
+          roomCodeEl.textContent = roomCode;
+          setCreateButtonPending(false);
+          createPanel.classList.add('hidden');
+          roomPanel.classList.remove('hidden');
+          statusPanel.classList.remove('hidden');
+          controls.classList.remove('hidden');
+          chatPanel.classList.remove('hidden');
+          dotViewer.className = 'status-dot waiting';
+          labelViewer.textContent = 'Waiting for viewer...';
+          break;
+
+        case 'viewer-joined':
+          dotViewer.className = 'status-dot connected';
+          labelViewer.textContent = 'Viewer connected';
+          if (screenStream) {
+            await createPeerConnection();
+          }
+          break;
+
+        case 'viewer-disconnected':
+          dotViewer.className = 'status-dot waiting';
+          labelViewer.textContent = 'Viewer disconnected';
+          dotWebrtc.className = 'status-dot disconnected';
+          labelWebrtc.textContent = 'Stream stopped';
+          resetPeerConnectionState();
+          break;
+
+        case 'answer':
+          if (!pc) break;
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(msg.data));
+            remoteDescriptionSet = true;
+            await flushBufferedIceCandidates();
+          } catch (err) {
+            console.error('Failed to set remote description:', err);
+            showError('WebRTC error: failed to process answer from viewer.');
+          }
+          break;
+
+        case 'ice-candidate':
+          if (!msg.data) break;
+          if (!pc) break;
+          try {
+            const candidate = new RTCIceCandidate(msg.data);
+            if (remoteDescriptionSet) {
+              await pc.addIceCandidate(candidate);
+            } else {
+              iceCandidateBuffer.push(candidate);
+            }
+          } catch (err) {
+            console.error('Failed to handle ICE candidate:', err);
+          }
+          break;
+
+        case 'request-renegotiation':
+          if (pc && screenStream) {
+            await renegotiate();
+          }
+          break;
+
+        case 'chat':
+          appendChat(msg.data.sender, msg.data.text, false);
+          break;
+      }
+    }
+
+    async function createPeerConnection() {
+      if (!roomCode || !isWsOpen()) {
+        showError('Cannot start stream: server connection is not active.');
+        return;
+      }
+
+      resetPeerConnectionState();
+      remoteDescriptionSet = false;
+
+      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          send(
+            { type: 'ice-candidate', data: event.candidate.toJSON() },
+            { requireRoom: true, silent: true }
+          );
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        const state = pc.connectionState;
+        if (state === 'connected') {
+          dotWebrtc.className = 'status-dot connected';
+          labelWebrtc.textContent = 'Streaming';
+        } else if (state === 'disconnected' || state === 'failed') {
+          dotWebrtc.className = 'status-dot disconnected';
+          labelWebrtc.textContent = 'Stream lost';
+          showError(`WebRTC connection ${state}. Try sharing again.`);
+        }
+      };
+
+      if (screenStream) {
+        screenStream.getTracks().forEach((track) => {
+          pc.addTrack(track, screenStream);
+        });
+      }
+
+      if (micStream) {
+        micStream.getTracks().forEach((track) => {
+          pc.addTrack(track, micStream);
+        });
+      }
+
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (!send({ type: 'offer', data: pc.localDescription.toJSON() }, { requireRoom: true })) {
+          showError('Failed to send offer to viewer.');
+        }
+      } catch (err) {
+        console.error('Failed to create offer:', err);
+        showError('Failed to create WebRTC offer.');
+      }
+    }
+
+    async function renegotiate() {
+      if (!pc) return;
+      try {
+        remoteDescriptionSet = false;
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        send({ type: 'offer', data: pc.localDescription.toJSON() }, { requireRoom: true });
+      } catch (err) {
+        console.error('Failed to renegotiate:', err);
+        showError('Failed to renegotiate connection.');
+      }
+    }
+
+    function stopSharing({ notifyViewer = false } = {}) {
+      if (notifyViewer) {
+        send({ type: 'stream-ended' }, { requireRoom: true, silent: true });
+      }
+
+      stopTracks(screenStream);
+      screenStream = null;
+
+      stopTracks(micStream);
+      micStream = null;
+      micEnabled = false;
+      btnMic.textContent = 'Microphone';
+      btnMic.className = 'btn btn-outline';
+
+      resetPeerConnectionState();
+      previewVideo.srcObject = null;
+      previewContainer.classList.add('hidden');
+      btnShare.disabled = false;
+      btnStop.disabled = true;
+      btnMic.disabled = true;
+      dotWebrtc.className = 'status-dot disconnected';
+      labelWebrtc.textContent = 'Stopped';
+    }
+
+    btnShare.addEventListener('click', async () => {
+      if (!roomCode || !isWsOpen()) {
+        showError('Create a room and stay connected before sharing.');
+        return;
+      }
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+        showError('Screen sharing requires HTTPS. Open this page using https:// instead of http://');
+        return;
+      }
+
+      try {
+        screenStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true,
+        });
+
+        previewVideo.srcObject = screenStream;
+        previewContainer.classList.remove('hidden');
+        btnShare.disabled = true;
+        btnStop.disabled = false;
+        btnMic.disabled = false;
+
+        const [videoTrack] = screenStream.getVideoTracks();
+        if (videoTrack) {
+          videoTrack.addEventListener('ended', () => {
+            stopSharing({ notifyViewer: true });
+          });
+        }
+
+        if (dotViewer.classList.contains('connected')) {
+          await createPeerConnection();
+        } else {
+          dotWebrtc.className = 'status-dot waiting';
+          labelWebrtc.textContent = 'Waiting for viewer';
+        }
+      } catch (err) {
+        console.error('Screen share error:', err);
+        if (err.name === 'NotAllowedError') {
+          showError('Screen share was cancelled or permission denied.');
+        } else {
+          showError(`Screen share error: ${err.message}`);
+        }
+      }
+    });
+
+    btnStop.addEventListener('click', () => {
+      stopSharing({ notifyViewer: true });
+    });
+
+    btnMic.addEventListener('click', async () => {
+      if (!roomCode || !isWsOpen()) {
+        showError('Server connection is required before enabling microphone.');
+        return;
+      }
+
+      if (!micEnabled) {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showError('Microphone requires HTTPS. Open this page using https://');
+          return;
+        }
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          micEnabled = true;
+          btnMic.textContent = 'Mute Mic';
+          btnMic.className = 'btn btn-success';
+
+          if (pc) {
+            micStream.getTracks().forEach((track) => {
+              pc.addTrack(track, micStream);
+            });
+            await renegotiate();
+          }
+        } catch (err) {
+          console.error('Mic error:', err);
+          if (err.name === 'NotAllowedError') {
+            showError('Microphone permission denied.');
+          } else {
+            showError(`Microphone error: ${err.message}`);
+          }
+        }
+      } else {
+        const micTracks = micStream ? micStream.getTracks() : [];
+        micTracks.forEach((track) => {
+          const sender = pc
+            ? pc.getSenders().find((candidateSender) => candidateSender.track === track)
+            : null;
+          if (sender && pc) {
+            pc.removeTrack(sender);
+          }
+          track.stop();
+        });
+        micStream = null;
+        micEnabled = false;
+        btnMic.textContent = 'Microphone';
+        btnMic.className = 'btn btn-outline';
+
+        if (pc) {
+          await renegotiate();
+        }
+      }
+    });
+
+    function appendChat(sender, text, isSent) {
+      const div = document.createElement('div');
+      div.className = `chat-msg ${isSent ? 'sent' : 'received'}`;
+      const label = document.createElement('div');
+      label.className = 'sender';
+      label.textContent = sender === 'host' ? 'You' : 'Viewer';
+      div.appendChild(label);
+      const body = document.createElement('div');
+      body.textContent = text;
+      div.appendChild(body);
+      chatMessages.appendChild(div);
+      chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
+
+    function sendChat() {
+      const text = chatInput.value.trim();
+      if (!text) return;
+      const didSend = send({ type: 'chat', data: text }, { requireRoom: true });
+      if (!didSend) return;
+      appendChat('host', text, true);
+      chatInput.value = '';
+    }
+
+    btnChatSend.addEventListener('click', sendChat);
+    chatInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') sendChat();
+    });
+
+    btnCopy.addEventListener('click', async () => {
+      if (!roomCode) return;
+      try {
+        await navigator.clipboard.writeText(roomCode);
+        btnCopy.textContent = '\u2713';
+        setTimeout(() => {
+          btnCopy.innerHTML = '&#128203;';
+        }, 1500);
+      } catch {
+        showError('Could not copy room code. You can copy it manually.');
+      }
+    });
+
+    btnCreate.addEventListener('click', async () => {
+      if (createRoomPending || roomCode) return;
+      setCreateButtonPending(true);
+      try {
+        await connectWS();
+        const didSend = send({ type: 'create-room' });
+        if (!didSend) {
+          setCreateButtonPending(false);
+        }
+      } catch {
+        setCreateButtonPending(false);
+        showError('Could not connect to server. Check network/certificate and try again.');
+      }
+    });
+  </script>
+</body>
+</html>
